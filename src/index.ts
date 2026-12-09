@@ -10,6 +10,8 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 
 import { SERVER_NAME, SERVER_VERSION } from './config/index.js';
+import { registerAnalyzeDependenciesTool } from './tools/analyze-dependencies.js';
+import { registerCheckProjectScriptsTool } from './tools/check-project-scripts.js';
 import { registerFindTodosTool } from './tools/find-todos.js';
 import { registerGitHistoryTool } from './tools/git-history.js';
 import { registerGitStatusTool } from './tools/git-status.js';
@@ -24,6 +26,8 @@ function createServer(): McpServer {
     registerFindTodosTool(server);
     registerGitStatusTool(server);
     registerGitHistoryTool(server);
+    registerAnalyzeDependenciesTool(server);
+    registerCheckProjectScriptsTool(server);
 
     return server;
 }
