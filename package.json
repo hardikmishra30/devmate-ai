@@ -5,6 +5,10 @@
   "description": "An AI-powered MCP developer assistant",
   "type": "module",
   "main": "dist/index.js",
+  "workspaces": ["apps/api", "apps/web"],
+  "overrides": {
+    "rollup": "$rollup"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
@@ -16,6 +20,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "rollup": "npm:@rollup/wasm-node@4.69.0",
     "@types/node": "^26.6.6",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"

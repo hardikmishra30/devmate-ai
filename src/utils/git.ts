@@ -158,9 +158,18 @@ export async function runGit(
     oversize: OversizeExplanation = { reason: '', advice: '' }
 ): Promise<GitRun> {
     try {
-        const { stdout, stderr } = await execFileAsync(gitPath, [...GIT_SAFETY_ARGS, ...args], {
+        const env = buildGitEnvironment();
+        const command = [...GIT_SAFETY_ARGS, ...args];
+        if (process.env.DEVMATE_LOCAL_API === '1') {
+            // The HTTP host selects projects dynamically. Do not activate user/system
+            // filters, fetch missing objects, or descend into a submodule's own config.
+            Object.assign(env, { GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+                GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_CEILING_DIRECTORIES: path.dirname(cwd) });
+            if (args[0] === 'status') command.push('--ignore-submodules=dirty');
+        }
+        const { stdout, stderr } = await execFileAsync(gitPath, command, {
             cwd,
-            env: buildGitEnvironment(),
+            env,
             shell: false, // never interpret the arguments with a shell
             timeout: GIT_TIMEOUT_MS,
             killSignal: 'SIGKILL',
@@ -228,6 +237,15 @@ export type NotARepositoryKind = 'not-a-repository' | 'no-work-tree' | 'not-repo
  * Returns 'repository', or the reason it is not one. Throws DevMateError for real failures.
  */
 export async function probeRepository(git: string, root: string): Promise<'repository' | NotARepositoryKind> {
+    if (process.env.DEVMATE_LOCAL_API === '1') {
+        // Clean/process filters can execute repository-defined programs even during
+        // git status. Inspect keys only, before probing or reading the working tree.
+        const config = await runGit(git, ['config', '--no-includes', '--name-only', '--get-regexp',
+            '^(filter\\.|include(if)?\\.|core\\.(worktree|alternaterefscommand)$|extensions\\.worktreeconfig$)'],
+            root, MAX_PROBE_OUTPUT_BYTES);
+        if (config.exitCode !== 1) throw new DevMateError('PERMISSION_DENIED',
+            'Git configuration could not be verified or contains settings unsupported by the local API.');
+    }
     // Is the target inside a work tree, and is it the TOP of that work tree?
     // `--show-cdup` prints the path up to the top-level directory; it is empty exactly at the top.
     const probe = await runGit(git, ['rev-parse', '--is-inside-work-tree', '--show-cdup'], root, MAX_PROBE_OUTPUT_BYTES);
