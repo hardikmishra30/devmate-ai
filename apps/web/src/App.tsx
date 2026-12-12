@@ -9,6 +9,7 @@ import {
   Layers3,
   LoaderCircle,
   Menu,
+  MessageSquare,
   Plus,
   RefreshCw,
   Settings,
@@ -22,6 +23,7 @@ import { Dashboard } from './pages/Dashboard';
 import { Tools } from './pages/Tools';
 import { Overview } from './pages/Overview';
 import { Git } from './pages/Git';
+import { Chat } from './pages/Chat';
 
 const pages = [
   {
@@ -30,6 +32,12 @@ const pages = [
     Icon: House,
     description:
       'Connect a local project and use MCP tools to inspect, analyze, and understand your codebase.',
+  },
+  {
+    id: 'chat',
+    title: 'AI Chat',
+    Icon: MessageSquare,
+    description: 'Ask Gemini about your project and review the evidence it can use.',
   },
   {
     id: 'overview',
@@ -153,6 +161,11 @@ export default function App() {
           </div>
         )}
         <div key={w.session?.sessionId ?? 'empty'}>
+          {w.session && (
+            <div hidden={page.id !== 'chat'}>
+              <Chat session={w.session} visible={page.id === 'chat'} workspaceBusy={!!w.busy} />
+            </div>
+          )}
           {page.id === 'dashboard' ? (
             <Dashboard w={w} connect={connect} />
           ) : !w.session ? (
@@ -163,9 +176,9 @@ export default function App() {
             <Overview w={w} />
           ) : page.id === 'git' ? (
             <Git w={w} />
-          ) : (
+          ) : page.id === 'tools' ? (
             <Tools w={w} selected={tool} />
-          )}
+          ) : null}
         </div>
       </main>
       <dialog ref={dialog} aria-label="Connect a local project">

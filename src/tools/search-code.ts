@@ -1,11 +1,8 @@
 // The search_code tool: literal-text search through source files in the target project.
-// Read-only. This is the only place that reads file CONTENTS, so it carries the most safeguards:
-// secret-file exclusion, binary/size checks, symlink refusal, and several scan budgets.
+// Read-only, with bounded source reads and opt-in context around literal hits.
 
-import { constants } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { open, readdir } from 'node:fs/promises';
-import type { FileHandle } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { McpServer } from '@modelcontextprotocol/server';
@@ -17,11 +14,11 @@ import {
     DEFAULT_SEARCH_EXTENSIONS,
     LOCKFILE_NAMES,
     SEARCH_EXCLUDED_DIRECTORIES,
-    isSensitiveFile,
-    looksBinary
+    isSensitiveFile
 } from '../utils/file-filters.js';
-import { compareEntries, isErrnoException, toDevMateError } from '../utils/filesystem.js';
-import { assertNotSensitivePath, resolveScanBase, resolveTargetRoot } from '../utils/path-security.js';
+import { compareEntries, toDevMateError } from '../utils/filesystem.js';
+import { resolveTargetRoot } from '../utils/path-security.js';
+import { assertCanonical, readSource, searchDirectoryBase, searchPath } from '../utils/source-reader.js';
 import { textResult } from '../utils/tool-result.js';
 
 // ---------------------------------------------------------------------------
@@ -32,13 +29,13 @@ const MAX_QUERY_LENGTH = 200;
 const DEFAULT_MAX_RESULTS = 50;
 const MAX_ALLOWED_RESULTS = 200;
 
-const MAX_FILE_SIZE_BYTES = 1024 * 1024; // files bigger than 1 MiB are skipped
 const MAX_FILES_SCANNED = 2000; // files actually opened and read
-const MAX_TOTAL_BYTES_SCANNED = 25 * 1024 * 1024; // across all files
 const MAX_ENTRIES_VISITED = 50_000; // directory entries looked at, even if skipped
 const MAX_SEARCH_DEPTH = 30; // directory levels below the searched path; deeper ones are not entered
 
 const MAX_SNIPPET_LENGTH = 200; // longest line text we return
+const MAX_CONTEXT_LINES = 3; // per side of a displayed hit
+const MAX_OUTPUT_BYTES = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Searching
@@ -60,68 +57,38 @@ function makeSnippet(line: string, matchColumn: number): string {
 
 function searchText(text: string, relativePath: string, ctx: SearchContext): void {
     const lines = text.split(/\r?\n/);
+    let lastIncluded = -1;
+    const columnOf = (line: string) => (ctx.caseSensitive ? line : line.toLowerCase()).indexOf(ctx.needle);
     for (const [index, line] of lines.entries()) {
-        const haystack = ctx.caseSensitive ? line : line.toLowerCase();
-        const column = haystack.indexOf(ctx.needle);
+        const column = columnOf(line);
         if (column === -1) {
             continue;
         }
         // Keep counting even after the result list is full, so the total is accurate.
         ctx.totalMatches += 1;
         if (ctx.matches.length < ctx.maxResults) {
-            ctx.matches.push({ file: relativePath, line: index + 1, text: makeSnippet(line, column) });
+            const start = Math.max(lastIncluded + 1, index - ctx.contextLines);
+            const before = lines.slice(start, index).map(line => makeSnippet(line, 0));
+            const after: string[] = [];
+            for (let i = index + 1; i < lines.length && i <= index + ctx.contextLines; i++) {
+                if (columnOf(lines[i]) !== -1) break; // another hit needs its own result slot
+                after.push(makeSnippet(lines[i], 0));
+            }
+            lastIncluded = index + after.length;
+            ctx.matches.push({ file: relativePath, line: index + 1, text: makeSnippet(line, column), before, after });
         }
     }
 }
 
-async function searchFile(absolutePath: string, ctx: SearchContext): Promise<void> {
-    let handle: FileHandle | undefined;
-    try {
-        // O_RDONLY: read-only. O_NOFOLLOW (POSIX only): fail if the LAST part of the path is a symlink.
-        // On Windows O_NOFOLLOW is undefined, so `?? 0` means this open does NOT refuse symlinks there.
-        // Parent directories are never checked by O_NOFOLLOW on any platform.
-        handle = await open(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-
-        // Ask the *open file* about itself, so the answer cannot go stale.
-        const info = await handle.stat();
-        if (!info.isFile()) {
-            ctx.skipped.unreadable += 1;
-            return;
-        }
-        if (info.size > MAX_FILE_SIZE_BYTES) {
-            ctx.skipped.tooLarge += 1;
-            return;
-        }
-        if (ctx.bytesScanned + info.size > MAX_TOTAL_BYTES_SCANNED) {
-            ctx.limitHit = 'bytes';
-            return;
-        }
-
-        ctx.filesScanned += 1;
-        ctx.bytesScanned += info.size;
-
-        const buffer = await handle.readFile();
-        if (looksBinary(buffer)) {
-            ctx.skipped.binary += 1;
-            return;
-        }
-
-        const relativePath = path.relative(ctx.root, absolutePath).split(path.sep).join('/');
-        searchText(buffer.toString('utf8'), relativePath, ctx);
-    } catch (error) {
-        if (isErrnoException(error) && error.code === 'ELOOP') {
-            ctx.skipped.symlinks += 1; // it was swapped for a symlink: refused by O_NOFOLLOW
-        } else {
-            ctx.skipped.unreadable += 1; // permission denied, vanished, I/O error, ...
-        }
-    } finally {
-        await handle?.close();
-    }
+async function searchFile(absolutePath: string, ctx: SearchContext, exact = false): Promise<void> {
+    const text = await readSource(absolutePath, ctx, exact);
+    if (text !== undefined) searchText(text, path.relative(ctx.root, absolutePath).split(path.sep).join('/'), ctx);
 }
 
 async function searchDirectory(absoluteDir: string, depth: number, ctx: SearchContext): Promise<void> {
     let entries: Dirent[];
     try {
+        await assertCanonical(absoluteDir);
         entries = await readdir(absoluteDir, { withFileTypes: true });
     } catch (error) {
         if (depth === 0) {
@@ -151,7 +118,7 @@ async function searchDirectory(absoluteDir: string, depth: number, ctx: SearchCo
         const fullPath = path.join(absoluteDir, entry.name);
 
         if (entry.isDirectory()) {
-            if (SEARCH_EXCLUDED_DIRECTORIES.has(entry.name)) {
+            if (SEARCH_EXCLUDED_DIRECTORIES.has(entry.name.toLowerCase())) {
                 continue;
             }
             if (depth >= MAX_SEARCH_DEPTH) {
@@ -169,7 +136,7 @@ async function searchDirectory(absoluteDir: string, depth: number, ctx: SearchCo
             ctx.skipped.sensitive += 1;
             continue;
         }
-        if (LOCKFILE_NAMES.has(entry.name)) {
+        if (LOCKFILE_NAMES.has(entry.name.toLowerCase())) {
             continue;
         }
         if (!ctx.extensions.has(path.extname(entry.name).toLowerCase())) {
@@ -186,8 +153,10 @@ async function searchDirectory(absoluteDir: string, depth: number, ctx: SearchCo
 
 async function searchCode(request: SearchRequest): Promise<SearchOutcome> {
     const root = await resolveTargetRoot();
-    const baseDir = await resolveScanBase(root, request.subPath);
-    assertNotSensitivePath(root, baseDir);
+    if (request.file !== undefined && request.subPath !== undefined) {
+        throw new DevMateError('INVALID_PATH', 'Specify either file or subPath, not both.');
+    }
+    const baseDir = await searchDirectoryBase(root, request.subPath);
 
     const extensions: ReadonlySet<string> = request.extensions
         ? new Set(request.extensions.map((extension) => extension.toLowerCase()))
@@ -198,6 +167,7 @@ async function searchCode(request: SearchRequest): Promise<SearchOutcome> {
         needle: request.caseSensitive ? request.query : request.query.toLowerCase(),
         caseSensitive: request.caseSensitive,
         extensions,
+        contextLines: request.contextLines,
         maxResults: request.maxResults,
         matches: [],
         totalMatches: 0,
@@ -209,12 +179,23 @@ async function searchCode(request: SearchRequest): Promise<SearchOutcome> {
         depthLimited: false
     };
 
-    await searchDirectory(baseDir, 0, ctx);
+    let target = baseDir;
+    if (request.file === undefined) {
+        await searchDirectory(baseDir, 0, ctx);
+    } else {
+        const relative = searchPath(request.file, true);
+        const name = path.basename(relative);
+        if (isSensitiveFile(name) || LOCKFILE_NAMES.has(name.toLowerCase()) || !extensions.has(path.extname(name).toLowerCase())) {
+            throw new DevMateError('PATH_IGNORED', 'The file is excluded or does not match the selected extensions.');
+        }
+        target = path.join(root, relative);
+        await searchFile(target, ctx, true);
+    }
 
     return {
         query: request.query,
         caseSensitive: request.caseSensitive,
-        scannedRelativePath: path.relative(root, baseDir).split(path.sep).join('/') || '.',
+        scannedRelativePath: path.relative(root, target).split(path.sep).join('/') || '.',
         extensions: [...extensions],
         maxResults: request.maxResults,
         matches: ctx.matches,
@@ -238,13 +219,16 @@ function formatSearchOutcome(outcome: SearchOutcome): string {
         `Searched path (relative to project): ${outcome.scannedRelativePath}`,
         `Extensions searched: ${outcome.extensions.join(', ')}`,
         `Files scanned: ${outcome.filesScanned}`,
-        `Total matching lines: ${outcome.totalMatches}`,
+        `Total matching lines: ${outcome.totalMatches}`
+    ];
+    const shownIndex = lines.length;
+    lines.push(
         `Results shown: ${outcome.matches.length}`,
         `Truncated by result limit: ${outcome.truncated ? `yes (maxResults = ${outcome.maxResults})` : 'no'}`,
         `Depth limit reached (max ${MAX_SEARCH_DEPTH} levels): ${outcome.depthLimited ? 'yes' : 'no'}`,
         `Skipped: ${skipped.sensitive} sensitive, ${skipped.binary} binary, ${skipped.tooLarge} too large (over 1 MiB), ` +
             `${skipped.unreadable} unreadable, ${skipped.symlinks} symbolic links (not followed)`
-    ];
+    );
 
     if (outcome.limitHit !== undefined) {
         lines.push(`Note: the search stopped early because the ${outcome.limitHit} limit was reached; totals are a lower bound.`);
@@ -261,12 +245,25 @@ function formatSearchOutcome(outcome: SearchOutcome): string {
         lines.push('No matches found.');
     } else {
         let currentFile = '';
-        for (const match of outcome.matches) {
-            if (match.file !== currentFile) {
-                lines.push(match.file);
-                currentFile = match.file;
+        const marker = 'Output truncated at 64 KiB; additional results omitted.';
+        let bytes = Buffer.byteLength(lines.join('\n')) + Buffer.byteLength(marker) + 1;
+        let shown = 0;
+        for (const { file, line, text, before, after } of outcome.matches) {
+            const block = [
+                ...(file !== currentFile ? [file] : []),
+                ...before.map((value, i) => `  ${line - before.length + i} | ${value}`),
+                `  ${line}: ${text}`,
+                ...after.map((value, i) => `  ${line + i + 1} | ${value}`)
+            ].join('\n');
+            bytes += Buffer.byteLength(block) + 1;
+            if (bytes > MAX_OUTPUT_BYTES) {
+                lines[shownIndex] = `Results shown: ${shown}`;
+                lines.splice(shownIndex + 1, 0, marker);
+                break;
             }
-            lines.push(`  ${match.line}: ${match.text}`);
+            lines.push(block);
+            currentFile = file;
+            shown++;
         }
     }
     return lines.join('\n');
@@ -276,7 +273,7 @@ function formatSearchOutcome(outcome: SearchOutcome): string {
 // MCP registration
 // ---------------------------------------------------------------------------
 
-const searchCodeInput = z.object({
+const searchCodeInput = z.strictObject({
     query: z
         .string()
         .min(1)
@@ -287,8 +284,13 @@ const searchCodeInput = z.object({
         .describe('Text to search for. Matched literally (not as a regular expression), within a single line.'),
     subPath: z
         .string()
+        .max(4096)
         .optional()
         .describe('Optional sub-directory to search, relative to the project root, e.g. "src". Defaults to the whole project.'),
+    file: z.string().regex(/\S/, 'Select a non-blank file path.').max(4096).optional()
+        .describe('Only search this exact project-relative file. Cannot be combined with subPath. Extension and exclusion filters still apply.'),
+    contextLines: z.number().int().min(0).max(MAX_CONTEXT_LINES).optional()
+        .describe('Surrounding lines on each side of a hit (0-3; default 0). Overlap is shown once; output is capped at 64 KiB.'),
     extensions: z
         .array(z.string().regex(/^\.[A-Za-z0-9]{1,10}$/, 'Each extension must start with a dot, e.g. ".ts"'))
         .min(1)
@@ -316,13 +318,15 @@ export function registerSearchCodeTool(server: McpServer): void {
             inputSchema: searchCodeInput,
             annotations: { readOnlyHint: true }
         },
-        async ({ query, subPath, extensions, caseSensitive, maxResults }) => {
+        async ({ query, subPath, file, contextLines, extensions, caseSensitive, maxResults }) => {
             // Log the query's length, not its text: a query could itself be a secret.
             console.error(`[devmate-ai] search_code called (queryLength=${query.length}, subPath=${subPath ?? '.'})`);
             try {
                 const outcome = await searchCode({
                     query,
                     subPath,
+                    file,
+                    contextLines: contextLines ?? 0,
                     extensions,
                     caseSensitive: caseSensitive ?? false,
                     maxResults: maxResults ?? DEFAULT_MAX_RESULTS

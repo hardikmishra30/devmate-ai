@@ -226,7 +226,7 @@ function parseStatusOutput(output: string): ParsedStatus {
 
 async function inspectGitStatus(expandUntrackedDirectories: boolean): Promise<GitStatusOutcome> {
     const root = await resolveTargetRoot(); // existing helper: DEVMATE_TARGET_DIR, real path, must be a directory
-    const git = await locateGit();
+    const git = await locateGit(root);
 
     // Step 1: is the target the top level of a Git work tree? (shared with git_history)
     const probe = await probeRepository(git, root);

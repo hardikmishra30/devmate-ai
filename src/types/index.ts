@@ -73,6 +73,8 @@ export interface InspectionResult {
 export interface SearchRequest {
     query: string;
     subPath: string | undefined;
+    file: string | undefined;
+    contextLines: number;
     extensions: string[] | undefined;
     caseSensitive: boolean;
     maxResults: number;
@@ -82,6 +84,8 @@ export interface SearchMatch {
     file: string; // relative to the project root, always with "/" separators
     line: number; // 1-based
     text: string;
+    before: string[];
+    after: string[];
 }
 
 export interface SkipCounts {
@@ -100,6 +104,7 @@ export interface SearchContext {
     needle: string; // the query, already lower-cased if the search is case-insensitive
     caseSensitive: boolean;
     extensions: ReadonlySet<string>;
+    contextLines: number;
     maxResults: number;
     matches: SearchMatch[];
     totalMatches: number;

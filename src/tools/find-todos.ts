@@ -5,15 +5,8 @@
 // out which parts of a line are comments (depends on the file type), then only accepts a marker
 // that starts a comment, so `const todoList`, URLs, and prose like "fixes a bug" are ignored.
 //
-// Reuse note: the directory walker below (scanDirectoryForTodos / scanFileForTodos) is a
-// mechanical copy of the one in tools/search-code.ts, because that walker is private to that file.
-// The security behaviour is meant to stay identical. A future refactor should move the shared
-// walker and the scan limits into utils/ so both tools use ONE implementation.
-
-import { constants } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { open, readdir } from 'node:fs/promises';
-import type { FileHandle } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { McpServer } from '@modelcontextprotocol/server';
@@ -25,11 +18,11 @@ import {
     DEFAULT_SEARCH_EXTENSIONS,
     LOCKFILE_NAMES,
     SEARCH_EXCLUDED_DIRECTORIES,
-    isSensitiveFile,
-    looksBinary
+    isSensitiveFile
 } from '../utils/file-filters.js';
-import { compareEntries, isErrnoException, toDevMateError } from '../utils/filesystem.js';
-import { assertNotSensitivePath, resolveScanBase, resolveTargetRoot } from '../utils/path-security.js';
+import { compareEntries, toDevMateError } from '../utils/filesystem.js';
+import { resolveTargetRoot } from '../utils/path-security.js';
+import { assertCanonical, readSource, searchDirectoryBase } from '../utils/source-reader.js';
 import { textResult } from '../utils/tool-result.js';
 
 // ---------------------------------------------------------------------------
@@ -41,10 +34,7 @@ const MAX_ALLOWED_RESULTS = 200;
 const MAX_LINE_LENGTH = 300; // longer lines are shortened with an ellipsis
 
 // Scan budgets. KEEP THESE IN SYNC with the same constants in tools/search-code.ts
-// (they are private there, so they are repeated here; see the reuse note at the top).
-const MAX_FILE_SIZE_BYTES = 1024 * 1024; // files bigger than 1 MiB are skipped
 const MAX_FILES_SCANNED = 2000; // files actually opened and read
-const MAX_TOTAL_BYTES_SCANNED = 25 * 1024 * 1024; // across all files
 const MAX_ENTRIES_VISITED = 50_000; // directory entries looked at, even if skipped
 const MAX_SEARCH_DEPTH = 30; // directory levels below the searched path; deeper ones are not entered
 
@@ -301,54 +291,16 @@ function scanTextForTodos(text: string, relativePath: string, syntax: CommentSyn
 // ---------------------------------------------------------------------------
 
 async function scanFileForTodos(absolutePath: string, ctx: TodoContext): Promise<void> {
-    let handle: FileHandle | undefined;
-    try {
-        // O_RDONLY: read-only. O_NOFOLLOW (POSIX only): fail if the LAST part of the path is a symlink.
-        // On Windows O_NOFOLLOW is undefined, so `?? 0` means this open does NOT refuse symlinks there.
-        // Parent directories are never checked by O_NOFOLLOW on any platform.
-        handle = await open(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-
-        // Ask the *open file* about itself, so the answer cannot go stale.
-        const info = await handle.stat();
-        if (!info.isFile()) {
-            ctx.skipped.unreadable += 1;
-            return;
-        }
-        if (info.size > MAX_FILE_SIZE_BYTES) {
-            ctx.skipped.tooLarge += 1;
-            return;
-        }
-        if (ctx.bytesScanned + info.size > MAX_TOTAL_BYTES_SCANNED) {
-            ctx.limitHit = 'bytes';
-            return;
-        }
-
-        ctx.filesScanned += 1;
-        ctx.bytesScanned += info.size;
-
-        const buffer = await handle.readFile();
-        if (looksBinary(buffer)) {
-            ctx.skipped.binary += 1;
-            return;
-        }
-
-        const relativePath = path.relative(ctx.root, absolutePath).split(path.sep).join('/');
-        const syntax = commentSyntaxFor(path.extname(absolutePath).toLowerCase());
-        scanTextForTodos(buffer.toString('utf8'), relativePath, syntax, ctx);
-    } catch (error) {
-        if (isErrnoException(error) && error.code === 'ELOOP') {
-            ctx.skipped.symlinks += 1; // it was swapped for a symlink: refused by O_NOFOLLOW
-        } else {
-            ctx.skipped.unreadable += 1; // permission denied, vanished, I/O error, ...
-        }
-    } finally {
-        await handle?.close();
-    }
+    const text = await readSource(absolutePath, ctx);
+    if (text === undefined) return;
+    const relativePath = path.relative(ctx.root, absolutePath).split(path.sep).join('/');
+    scanTextForTodos(text, relativePath, commentSyntaxFor(path.extname(absolutePath).toLowerCase()), ctx);
 }
 
 async function scanDirectoryForTodos(absoluteDir: string, depth: number, ctx: TodoContext): Promise<void> {
     let entries: Dirent[];
     try {
+        await assertCanonical(absoluteDir);
         entries = await readdir(absoluteDir, { withFileTypes: true });
     } catch (error) {
         if (depth === 0) {
@@ -378,7 +330,7 @@ async function scanDirectoryForTodos(absoluteDir: string, depth: number, ctx: To
         const fullPath = path.join(absoluteDir, entry.name);
 
         if (entry.isDirectory()) {
-            if (SEARCH_EXCLUDED_DIRECTORIES.has(entry.name)) {
+            if (SEARCH_EXCLUDED_DIRECTORIES.has(entry.name.toLowerCase())) {
                 continue;
             }
             if (depth >= MAX_SEARCH_DEPTH) {
@@ -396,7 +348,7 @@ async function scanDirectoryForTodos(absoluteDir: string, depth: number, ctx: To
             ctx.skipped.sensitive += 1;
             continue;
         }
-        if (LOCKFILE_NAMES.has(entry.name)) {
+        if (LOCKFILE_NAMES.has(entry.name.toLowerCase())) {
             continue;
         }
         if (!ctx.extensions.has(path.extname(entry.name).toLowerCase())) {
@@ -417,8 +369,7 @@ async function scanDirectoryForTodos(absoluteDir: string, depth: number, ctx: To
 
 async function findTodos(request: TodoRequest): Promise<TodoOutcome> {
     const root = await resolveTargetRoot();
-    const baseDir = await resolveScanBase(root, request.subPath);
-    assertNotSensitivePath(root, baseDir);
+    const baseDir = await searchDirectoryBase(root, request.subPath);
 
     // Keep the markers in the canonical order, without duplicates.
     const markers = SUPPORTED_MARKERS.filter(

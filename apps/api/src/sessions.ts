@@ -15,6 +15,7 @@ class Session {
     readonly transport: StdioClientTransport;
     readonly tools = new Map<string, Tool>();
     closed = false;
+    readonly lifetime = new AbortController();
 
     constructor(readonly directory: string) {
         const trustedPath = (process.env.PATH ?? '').split(path.delimiter).filter(entry => {
@@ -24,9 +25,9 @@ class Session {
         }).join(path.delimiter);
         this.transport = new StdioClientTransport({
             command: process.execPath, args: [path.join(installation, 'dist/index.js')],
-            cwd: installation, env: { PATH: trustedPath, DEVMATE_TARGET_DIR: directory, DEVMATE_LOCAL_API: '1' }, stderr: 'ignore'
+            cwd: installation, env: { PATH: trustedPath, DEVMATE_TARGET_DIR: directory }, stderr: 'ignore'
         });
-        this.client.onclose = () => { this.closed = true; };
+        this.client.onclose = () => { this.closed = true; this.lifetime.abort(); };
     }
 
     async start() {
@@ -41,6 +42,7 @@ class Session {
 
     async close() {
         this.closed = true;
+        this.lifetime.abort();
         await this.client.close();
         await this.transport.close(); // Also handles failures before client ownership.
     }
@@ -93,7 +95,9 @@ export class Sessions {
         return [...this.require(id).tools.values()];
     }
 
-    call(id: string, name: string, args: Record<string, unknown>) {
+    signal(id: string) { return this.require(id).lifetime.signal; }
+
+    call(id: string, name: string, args: Record<string, unknown>, timeout = 30_000) {
         return this.exclusive(async () => {
             const session = this.require(id);
             const tool = session.tools.get(name);
@@ -101,13 +105,15 @@ export class Sessions {
                 || tool.inputSchema.required?.some(key => !Object.hasOwn(args, key))) {
                 throw new ApiError(400, 'Invalid tool or arguments.');
             }
-            const sub = args.subPath;
-            if (typeof sub === 'string' && (path.win32.isAbsolute(sub) || /^[a-z]:/i.test(sub)
-                || sub.includes('\0') || sub.split(/[/\\]/).includes('..'))) {
-                throw new ApiError(400, 'subPath must be inside the selected project.');
+            for (const field of ['subPath', 'file']) {
+                const value = args[field];
+                if (typeof value === 'string' && (path.win32.isAbsolute(value) || /^[a-z]:/i.test(value)
+                    || value.includes('\0') || value.split(/[/\\]/).includes('..'))) {
+                    throw new ApiError(400, `${field} must be inside the selected project.`);
+                }
             }
             try {
-                return await session.client.callTool({ name, arguments: args }, { timeout: 30_000 });
+                return await session.client.callTool({ name, arguments: args }, { timeout: Math.min(timeout, 30_000) });
             } catch {
                 // A cancelled scan may still be running: discard the child before accepting new work.
                 await session.close();

@@ -129,7 +129,7 @@ async function inspectGitHistory(limit: number): Promise<GitHistoryOutcome> {
     }
 
     const root = await resolveTargetRoot(); // existing helper: DEVMATE_TARGET_DIR, real path, must be a directory
-    const git = await locateGit();
+    const git = await locateGit(root);
 
     // Step 1: is the target the top level of a Git work tree? (shared with git_status)
     const probe = await probeRepository(git, root);
@@ -154,7 +154,7 @@ async function inspectGitHistory(limit: number): Promise<GitHistoryOutcome> {
     //   --encoding=UTF-8      always output UTF-8          HEAD --              the history of the current commit
     const run = await runGit(
         git,
-        ['log', '-n', String(limit + 1), '--no-color', '--no-patch', '--no-show-signature', '--encoding=UTF-8', LOG_FORMAT, 'HEAD', '--'],
+        ['log', '-n', String(limit + 1), '--no-color', '--no-patch', '--no-ext-diff', '--no-textconv', '--no-show-signature', '--encoding=UTF-8', LOG_FORMAT, 'HEAD', '--'],
         root,
         MAX_LOG_OUTPUT_BYTES,
         LOG_OVERSIZE

@@ -56,6 +56,14 @@ test('local HTTP API with real MCP children', async t => {
         'analyze_dependencies', 'check_project_scripts', 'find_references'
     ].sort());
     const call = (name, args) => post(one + '/tool-calls', { name, arguments: args });
+    const search = args => call('search_code', { query: 'marker', ...args });
+    await writeFile(path.join(first, 'context.ts'), 'before\nconst marker = 1;\nafter');
+    const scoped = await search({ file: 'context.ts', contextLines: 1 });
+    assert.equal(scoped.status, 200);
+    assert.match((await scoped.json()).content[0].text, /context.ts\n  1 \| before\n  2: const marker = 1;\n  3 \| after/);
+    assert.equal((await search({ file: '..\\context.ts' })).status, 400);
+    for (const args of [{ file: '.env.ts' }, { file: 'dist/app.ts' }, { contextLines: 4 },
+        { file: 'context.ts', subPath: '.' }]) assert.equal((await search(args)).status, 422);
     const info = await (await call('get_project_info', {})).json();
     assert.match(info.content[0].text, /sample\.ts/);
     const refs = await (await call('find_references', { query: 'auth' })).json();

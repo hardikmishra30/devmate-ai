@@ -38,7 +38,6 @@ export function useWorkspace() {
     replace(next);
     setTools(discovered.tools);
     log('Project connected');
-    await inspect(next.sessionId);
   }
   // A single operation owns selection, discovery and results until it finishes;
   // the backend also rejects concurrent calls. Polls never replace an in-flight session.
@@ -90,6 +89,7 @@ export function useWorkspace() {
         const next = await api.connect(path);
         replace();
         await load(next);
+        await inspect(next.sessionId);
         setHealth('Connected');
         notify(`Connected to ${next.project.name}`);
       } catch (e) {

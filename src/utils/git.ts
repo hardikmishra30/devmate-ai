@@ -9,7 +9,7 @@
 
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
+import { access, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { promisify } from 'node:util';
@@ -31,7 +31,6 @@ export const MAX_PROBE_OUTPUT_BYTES = 64 * 1024; // `git rev-parse` prints a few
  * find its executables, your home folder (for global config) and, on Windows, SystemRoot.
  */
 const GIT_ENV_ALLOWLIST = [
-    'PATH',
     'HOME',
     'USERPROFILE',
     'HOMEDRIVE',
@@ -50,6 +49,10 @@ const GIT_FIXED_ENV = {
     GIT_OPTIONAL_LOCKS: '0',
     GIT_TERMINAL_PROMPT: '0',
     GIT_PAGER: 'cat',
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ALLOW_PROTOCOL: '',
+    GIT_NO_LAZY_FETCH: '1',
     LC_ALL: 'C'
 } as const;
 
@@ -59,7 +62,7 @@ const GIT_FIXED_ENV = {
  *   --no-pager              never start a pager program
  *   -c core.fsmonitor=false a repository's config must not make Git launch an external helper
  */
-const GIT_SAFETY_ARGS = ['--no-optional-locks', '--no-pager', '-c', 'core.fsmonitor=false'] as const;
+const GIT_SAFETY_ARGS = ['--no-optional-locks', '--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'] as const;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -95,7 +98,10 @@ function isProcessFailure(value: unknown): value is ProcessFailure {
 
 const execFileAsync = promisify(execFile);
 
-let cachedGitPath: string | undefined;
+function outsideTarget(root: string, candidate: string): boolean {
+    const relative = path.relative(root, candidate);
+    return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
 
 /**
  * Finds the `git` executable, looking ONLY in absolute PATH directories.
@@ -103,26 +109,23 @@ let cachedGitPath: string | undefined;
  * Windows) a program in the working directory wins. The working directory here is the repository
  * we are inspecting, which could contain a fake `git`. So those entries are never used.
  */
-export async function locateGit(): Promise<string> {
-    if (cachedGitPath !== undefined) {
-        return cachedGitPath;
-    }
-
+export async function locateGit(root: string): Promise<string> {
     const fileNames = process.platform === 'win32' ? ['git.exe'] : ['git'];
     for (const directory of (process.env['PATH'] ?? '').split(path.delimiter)) {
-        if (directory === '' || !path.isAbsolute(directory)) {
+        if (!path.isAbsolute(directory) || !outsideTarget(root, directory)) {
             continue;
         }
         for (const fileName of fileNames) {
             const candidate = path.join(directory, fileName);
             try {
-                const info = await stat(candidate);
+                const executable = await realpath(candidate);
+                if (!outsideTarget(root, executable)) continue;
+                const info = await stat(executable);
                 if (!info.isFile()) {
                     continue;
                 }
-                await access(candidate, constants.X_OK);
-                cachedGitPath = candidate;
-                return candidate;
+                await access(executable, constants.X_OK);
+                return executable;
             } catch {
                 // Not in this directory (or not executable): try the next one.
             }
@@ -160,13 +163,9 @@ export async function runGit(
     try {
         const env = buildGitEnvironment();
         const command = [...GIT_SAFETY_ARGS, ...args];
-        if (process.env.DEVMATE_LOCAL_API === '1') {
-            // The HTTP host selects projects dynamically. Do not activate user/system
-            // filters, fetch missing objects, or descend into a submodule's own config.
-            Object.assign(env, { GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
-                GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_CEILING_DIRECTORIES: path.dirname(cwd) });
-            if (args[0] === 'status') command.push('--ignore-submodules=dirty');
-        }
+        env.PATH = path.dirname(gitPath);
+        env.GIT_CEILING_DIRECTORIES = path.dirname(cwd);
+        if (args[0] === 'status') command.push('--ignore-submodules=dirty');
         const { stdout, stderr } = await execFileAsync(gitPath, command, {
             cwd,
             env,
@@ -237,15 +236,13 @@ export type NotARepositoryKind = 'not-a-repository' | 'no-work-tree' | 'not-repo
  * Returns 'repository', or the reason it is not one. Throws DevMateError for real failures.
  */
 export async function probeRepository(git: string, root: string): Promise<'repository' | NotARepositoryKind> {
-    if (process.env.DEVMATE_LOCAL_API === '1') {
-        // Clean/process filters can execute repository-defined programs even during
-        // git status. Inspect keys only, before probing or reading the working tree.
-        const config = await runGit(git, ['config', '--no-includes', '--name-only', '--get-regexp',
-            '^(filter\\.|include(if)?\\.|core\\.(worktree|alternaterefscommand)$|extensions\\.worktreeconfig$)'],
-            root, MAX_PROBE_OUTPUT_BYTES);
-        if (config.exitCode !== 1) throw new DevMateError('PERMISSION_DENIED',
-            'Git configuration could not be verified or contains settings unsupported by the local API.');
-    }
+    // Reject unsafe configuration before inspecting either status or history.
+    // Read keys only and never follow config includes, even for standalone MCP.
+    const config = await runGit(git, ['config', '--no-includes', '--name-only', '--get-regexp',
+        '^(filter\\.|include(if)?\\.|diff\\.(external$|.*\\.(command|textconv)$)|core\\.(worktree|alternaterefscommand)$|extensions\\.worktreeconfig$)'],
+        root, MAX_PROBE_OUTPUT_BYTES);
+    if (config.exitCode !== 1) throw new DevMateError('PERMISSION_DENIED',
+        'Git configuration could not be verified or contains settings unsupported by DevMate.');
     // Is the target inside a work tree, and is it the TOP of that work tree?
     // `--show-cdup` prints the path up to the top-level directory; it is empty exactly at the top.
     const probe = await runGit(git, ['rev-parse', '--is-inside-work-tree', '--show-cdup'], root, MAX_PROBE_OUTPUT_BYTES);

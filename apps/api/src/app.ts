@@ -2,9 +2,12 @@ import express, { type ErrorRequestHandler } from 'express';
 import { z } from 'zod/v4';
 import { ApiError } from './projects.js';
 import { Sessions, toolNames } from './sessions.js';
+import { createGeminiProbe } from './ai/gemini.js';
+import { ChatAgent, chatMessage } from './ai/agent.js';
 
-export function startApi(port = 4317) {
+export function startApi(port = 4317, testGemini = createGeminiProbe(), generate?: ConstructorParameters<typeof ChatAgent>[1]) {
     const sessions = new Sessions();
+    const agent = new ChatAgent(sessions, generate);
     const app = express();
     app.disable('x-powered-by');
     app.use((req, res, next) => {
@@ -33,12 +36,29 @@ export function startApi(port = 4317) {
         next(z.uuidv4().safeParse(id).success ? undefined : new ApiError(400, 'Invalid session ID.'));
     });
     app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
+    app.post('/api/ai/test', async (req, res) => {
+        z.strictObject({}).parse(req.body);
+        res.json(await testGemini());
+    });
     app.get('/api/projects', (_req, res) => res.json({ projects: sessions.current ? [sessions.current] : [] }));
     app.post('/api/project-session', async (req, res) => {
         const { path } = z.strictObject({ path: z.string().min(1).max(4096) }).parse(req.body);
         res.status(201).json(await sessions.start(path));
     });
     app.get('/api/sessions/:id/tools', (req, res) => res.json({ tools: sessions.list(req.params.id) }));
+    app.get('/api/sessions/:id/chat/status', (req, res) => res.json(agent.status(req.params.id)));
+    app.post('/api/sessions/:id/chat', async (req, res) => {
+        const { message, context } = z.strictObject({ message: chatMessage, context: z.unknown().optional() }).parse(req.body);
+        res.json(await agent.start(req.params.id, message, context));
+    });
+    app.post('/api/sessions/:id/chat/:turnId/approve', async (req, res) => {
+        z.strictObject({}).parse(req.body);
+        res.json(await agent.approve(req.params.id, z.uuidv4().parse(req.params.turnId)));
+    });
+    app.post('/api/sessions/:id/chat/:turnId/reject', (req, res) => {
+        z.strictObject({}).parse(req.body);
+        res.json(agent.reject(req.params.id, z.uuidv4().parse(req.params.turnId)));
+    });
     app.post('/api/sessions/:id/tool-calls', async (req, res) => {
         const call = z.strictObject({ name: z.enum(toolNames), arguments: z.record(z.string(), z.unknown()) }).parse(req.body);
         // The MCP server validates argument values with its original Zod schema.
